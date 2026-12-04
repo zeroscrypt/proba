@@ -181,3 +181,34 @@ def test_upgrade_failure_rolls_back(box, stage):
     assert done.returncode != 0
     assert (box.repo / "docker" / "requirements.txt").read_text() == "old\n"
     assert not any(c[0] == "tag" for c in box.calls())
+
+
+def test_reports_stay_in_ignored_folder(box, tmp_path):
+    shutil.copy(ROOT / ".gitignore", box.repo / ".gitignore")
+    (box.repo / "reports").mkdir()
+    shutil.copy(ROOT / "reports" / ".gitignore", box.repo / "reports" / ".gitignore")
+    box.git("add", "-A")
+    box.git("commit", "-q", "-m", "ignore")
+    project = tmp_path / "p"
+    project.mkdir()
+    done = box.run("scan", str(project))
+    assert done.returncode == 0, done.stderr
+    made = next(p for p in (box.repo / "reports").iterdir() if p.is_dir())
+    (made / "report.md").write_text("секрет проекта")
+    (box.repo / "reports" / "note.txt").write_text("x")
+    box.git("add", "-A")
+    assert box.git("status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize("out", ["results", "src/out", "."])
+def test_reports_elsewhere_inside_repository_refused(box, tmp_path, out):
+    project = tmp_path / "p"
+    project.mkdir()
+    done = box.run("scan", str(project), "--out", str(box.repo / out))
+    assert done.returncode == 2 and "reports/" in done.stderr
+
+
+def test_self_scan_skips_old_reports(box):
+    done = box.run("scan", str(box.repo), "--builtin-config")
+    assert done.returncode == 0, done.stderr
+    assert "type=tmpfs,dst=/src/reports" in box.calls()[-1]

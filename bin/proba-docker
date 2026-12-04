@@ -17,6 +17,8 @@ IMAGES_IN="$ROOT/docker/images.in"
 IMAGES_LOCK="$ROOT/docker/images.lock"
 IMAGE_KEYS="BASE GITLEAKS_IMAGE OSV_IMAGE"
 DB_DIR="${PROBA_DB_DIR:-$HOME/.proba/db}"
+# всё содержимое, кроме reports/.gitignore, не попадает в git
+REPORTS="$ROOT/reports"
 CLEANUP=""
 UPGRADE_BACKUP=""
 on_exit() {
@@ -175,9 +177,14 @@ cmd_scan() {
     need_image
   fi
   resolve_target "$target"
-  [ -n "$out" ] || out="$PWD/proba-reports/$NAME-$(date +%Y%m%d-%H%M%S)"
+  [ -n "$out" ] || out="$REPORTS/$NAME-$(date +%Y%m%d-%H%M%S)"
   mkdir -p "$out" "$DB_DIR"
   out="$(cd "$out" && pwd -P)"
+  # внутри репозитория proba отчётам место только там, где их не увидит git
+  case "$out/" in
+    "$REPORTS"/*) ;;
+    "$ROOT"/*) die "внутри репозитория proba отчёты пишутся только в reports/: $out" ;;
+  esac
   mountable "$out"; mountable "$DB_DIR"
 
   local args=(run /src --db-dir /db --out /reports --name "$NAME")
@@ -189,11 +196,18 @@ cmd_scan() {
   fi
   if [ "$online" = 1 ]; then network="bridge"; args+=(--online); fi
 
-  sandbox --network "$network" \
-    --mount "type=bind,src=$SRC,dst=/src,readonly" \
-    --mount "type=bind,src=$DB_DIR,dst=/db,readonly" \
-    --mount "type=bind,src=$out,dst=/reports" \
-    "$IMAGE" "${args[@]}" || status=$?
+  local mounts=(--mount "type=bind,src=$SRC,dst=/src,readonly"
+    --mount "type=bind,src=$DB_DIR,dst=/db,readonly"
+    --mount "type=bind,src=$out,dst=/reports")
+  # при проверке самой proba прошлые отчёты не сканируются
+  if [ "$SRC" = "$ROOT" ]; then
+    local old
+    for old in reports proba-reports; do
+      if [ -d "$ROOT/$old" ]; then mounts+=(--mount "type=tmpfs,dst=/src/$old"); fi
+    done
+  fi
+
+  sandbox --network "$network" "${mounts[@]}" "$IMAGE" "${args[@]}" || status=$?
   echo "Отчёт: $out/report.md"
   exit "$status"
 }
@@ -285,7 +299,7 @@ cmd_upgrade() {
   for file in $UPGRADE_FILES; do
     if [ -f "$ROOT/docker/$file" ]; then cp "$ROOT/docker/$file" "$UPGRADE_BACKUP/$file"; fi
   done
-  reports="$ROOT/proba-reports/upgrade-$(date +%Y%m%d-%H%M%S)"
+  reports="$REPORTS/upgrade-$(date +%Y%m%d-%H%M%S)"
   IMAGE="$CANDIDATE"
   # каждый шаг в своей оболочке: ошибка в любом приводит к откату
   # "( ... ) || ..." отключил бы set -e внутри шага, поэтому код возврата берём отдельно

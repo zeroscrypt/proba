@@ -11,3 +11,5 @@ docker/vendor/*
 !docker/vendor/README.md
 .env
 .DS_Store
+/reports/*
+!/reports/.gitignore
