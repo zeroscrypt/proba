@@ -1,0 +1,14 @@
+# Шаблон для репозитория продукта. Замените образ на свой, закреплённый по digest.
+proba:
+  stage: test
+  image:
+    name: registry.example/proba@sha256:REPLACE
+    entrypoint: [""]
+  variables:
+    GIT_DEPTH: "0"          # полная история нужна для поиска секретов
+  script:
+    - python -m proba run . --db-dir "$PROBA_DB_DIR" --out proba-reports
+  artifacts:
+    when: always
+    paths: [proba-reports/]
+    expire_in: 30 days

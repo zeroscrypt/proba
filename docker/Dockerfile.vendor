@@ -1,0 +1,17 @@
+# Сборка без доступа в интернет: всё берётся из docker/vendor и сверяется по SHA256.
+# BASE обязателен и должен быть закреплён по digest: python:3.12@sha256:...
+ARG BASE
+FROM ${BASE}
+COPY docker/vendor /opt/vendor
+RUN cd /opt/vendor && sha256sum --strict -c SHA256SUMS \
+ && pip install --no-cache-dir --no-index --find-links wheels PyYAML pytest ruff bandit \
+ && install -m 0755 bin/gitleaks bin/osv-scanner bin/opengrep /usr/local/bin/ \
+ && rm -rf /opt/vendor
+COPY src /opt/proba
+RUN chmod -R a+rX /opt/proba
+ENV PYTHONPATH=/opt/proba PYTHONDONTWRITEBYTECODE=1
+RUN useradd --create-home --uid 10001 proba
+USER proba
+RUN cd /tmp && python -m proba --version
+WORKDIR /src
+ENTRYPOINT ["python", "-m", "proba"]

@@ -1,0 +1,23 @@
+# Шаблон .github/workflows/proba.yml для репозитория продукта.
+# Замените REPLACE: образ по digest, действия по SHA коммита.
+name: proba
+on: [pull_request]
+permissions:
+  contents: read
+jobs:
+  proba:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@REPLACE
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: |
+          mkdir -p reports db && chmod 777 reports db
+          docker run --rm -v "$PWD:/src:ro" -v "$PWD/db:/db" -v "$PWD/reports:/reports" \
+            registry.example/proba@sha256:REPLACE run /src --online --out /reports
+      - uses: actions/upload-artifact@REPLACE
+        if: always()
+        with:
+          name: proba-reports
+          path: reports/

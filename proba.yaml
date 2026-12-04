@@ -1,0 +1,10 @@
+version: 1
+project: proba
+checks:
+  lint: {}
+  tests: {}
+  sast: {}
+  rules: {}
+  secrets: {}
+  secrets-history: {}
+  deps: {}

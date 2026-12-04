@@ -1,0 +1,36 @@
+# Собственные правила proba (лицензия MIT). Работают без сети.
+rules:
+  - id: proba-tls-verify-disabled
+    languages: [python]
+    severity: ERROR
+    message: Отключена проверка TLS-сертификата
+    pattern-either:
+      - pattern: requests.$F(..., verify=False, ...)
+      - pattern: httpx.$F(..., verify=False, ...)
+      - pattern: ssl._create_unverified_context(...)
+  - id: proba-ssh-hostkey-autoadd
+    languages: [python]
+    severity: ERROR
+    message: Ключ SSH-хоста принимается без проверки
+    pattern-either:
+      - pattern: $C.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+      - pattern: $C.set_missing_host_key_policy(paramiko.WarningPolicy())
+  - id: proba-subprocess-shell
+    languages: [python]
+    severity: ERROR
+    message: Запуск команды через оболочку; возможна инъекция
+    pattern: subprocess.$F(..., shell=True, ...)
+  - id: proba-unsafe-yaml
+    languages: [python]
+    severity: ERROR
+    message: Небезопасная загрузка YAML
+    pattern-either:
+      - pattern: yaml.unsafe_load(...)
+      - pattern: yaml.load($X, Loader=yaml.Loader)
+  - id: proba-unsafe-pickle
+    languages: [python]
+    severity: WARNING
+    message: pickle небезопасен для недоверенных данных
+    pattern-either:
+      - pattern: pickle.load(...)
+      - pattern: pickle.loads(...)

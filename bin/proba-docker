@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+# Всё выполняется в контейнерах. На машине нужен только Docker.
+set -euo pipefail
+
+SELF="$0"
+while [ -L "$SELF" ]; do
+  link="$(readlink "$SELF")"
+  case "$link" in /*) SELF="$link" ;; *) SELF="$(dirname "$SELF")/$link" ;; esac
+done
+ROOT="$(cd "$(dirname "$SELF")/.." && pwd -P)"
+IMAGE="${PROBA_IMAGE:-proba:0.1.0}"
+PYTHON_IMAGE="${PROBA_PYTHON_IMAGE:-python:3.12-slim-bookworm}"
+DB_DIR="${PROBA_DB_DIR:-$HOME/.proba/db}"
+CLEANUP=""
+trap 'if [ -n "$CLEANUP" ]; then rm -rf "$CLEANUP"; fi' EXIT
+
+die() { echo "proba: $*" >&2; exit 2; }
+
+usage() {
+  cat <<USAGE
+Использование:
+  ./proba setup                         первый запуск: сборка, тесты, самопроверка
+  ./proba scan <папка|git-URL> [--online] [--out КАТАЛОГ] [--builtin-config]
+  ./proba update <папка|git-URL>        скачать базы уязвимостей для офлайна
+  ./proba doctor                        инструменты внутри образа
+  ./proba test                          автотесты proba в контейнере
+  ./proba selftest                      сканеры находят заложенные проблемы?
+  ./proba lock                          зафиксировать зависимости образа с хешами
+  ./proba build                         пересобрать образ
+  ./proba export|import <файл.tar>      перенос образа в закрытый контур
+  ./proba clean                         удалить образы и данные proba
+
+Коды возврата scan: 0 PASS, 1 FAIL, 2 INCOMPLETE или ошибка.
+USAGE
+}
+
+need_docker() {
+  command -v docker >/dev/null 2>&1 || die "docker не найден"
+  docker info >/dev/null 2>&1 || die "docker не запущен"
+}
+
+mountable() { case "$1" in *,*) die "запятая в пути не поддерживается: $1" ;; esac; }
+
+cmd_build() { docker build -f "$ROOT/docker/Dockerfile" -t "$IMAGE" "$ROOT"; }
+
+need_image() { docker image inspect "$IMAGE" >/dev/null 2>&1 || cmd_build; }
+
+sandbox() {
+  docker run --rm --read-only --tmpfs /tmp:rw,exec,size=2g \
+    --cap-drop ALL --security-opt no-new-privileges --pids-limit 1024 \
+    --user "$(id -u):$(id -g)" -e HOME=/tmp "$@"
+}
+
+# Устанавливает SRC, NAME, REMOTE
+resolve_target() {
+  local target="$1"
+  case "$target" in
+    -*) die "неизвестный параметр: $target" ;;
+    https://*|ssh://*|git@*|file://*)
+      mkdir -p "$HOME/.proba/tmp"
+      CLEANUP="$(mktemp -d "$HOME/.proba/tmp/clone.XXXXXX")"
+      if command -v git >/dev/null 2>&1; then
+        # клонируем на хосте: ваши учётные данные git не попадают в контейнер
+        git -c core.hooksPath=/dev/null clone --quiet -- "$target" "$CLEANUP/src" \
+          || die "не удалось клонировать репозиторий"
+      else
+        # без git на машине: клонирование в контейнере, только открытые репозитории
+        mountable "$CLEANUP"
+        sandbox --network bridge --mount "type=bind,src=$CLEANUP,dst=/work" --entrypoint git \
+          "$IMAGE" -c core.hooksPath=/dev/null clone --quiet -- "$target" /work/src \
+          || die "не удалось клонировать репозиторий"
+      fi
+      SRC="$CLEANUP/src"
+      NAME="$(basename "${target%/}" .git)"
+      REMOTE=1 ;;
+    *)
+      [ -d "$target" ] || die "нет такой папки: $target"
+      SRC="$(cd "$target" && pwd -P)"
+      NAME="$(basename "$SRC")"
+      REMOTE=0 ;;
+  esac
+  NAME="$(printf '%s' "$NAME" | tr -c 'A-Za-z0-9._-' '_')"
+  mountable "$SRC"
+}
+
+cmd_scan() {
+  [ $# -ge 1 ] || die "укажите папку или git-URL"
+  local target="$1" online=0 builtin=0 out="" network="none" status=0
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --online) online=1 ;;
+      --builtin-config) builtin=1 ;;
+      --out) [ $# -ge 2 ] || die "--out требует каталог"; out="$2"; shift ;;
+      *) die "неизвестный параметр: $1" ;;
+    esac
+    shift
+  done
+  need_docker; need_image; resolve_target "$target"
+  [ -n "$out" ] || out="$PWD/proba-reports/$NAME-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$out" "$DB_DIR"
+  out="$(cd "$out" && pwd -P)"
+  mountable "$out"; mountable "$DB_DIR"
+
+  local args=(run /src --db-dir /db --out /reports --name "$NAME")
+  # настройкам из чужого репозитория не доверяем
+  if [ "$REMOTE" = 1 ] || [ "$builtin" = 1 ]; then
+    args+=(--builtin-config)
+  else
+    args+=(--default-if-missing)
+  fi
+  if [ "$online" = 1 ]; then network="bridge"; args+=(--online); fi
+
+  sandbox --network "$network" \
+    --mount "type=bind,src=$SRC,dst=/src,readonly" \
+    --mount "type=bind,src=$DB_DIR,dst=/db,readonly" \
+    --mount "type=bind,src=$out,dst=/reports" \
+    "$IMAGE" "${args[@]}" || status=$?
+  echo "Отчёт: $out/report.md"
+  exit "$status"
+}
+
+cmd_update() {
+  [ $# -eq 1 ] || die "укажите папку или git-URL"
+  need_docker; need_image; resolve_target "$1"
+  mkdir -p "$DB_DIR"; mountable "$DB_DIR"
+  sandbox --network bridge \
+    --mount "type=bind,src=$SRC,dst=/src,readonly" \
+    --mount "type=bind,src=$DB_DIR,dst=/db" \
+    "$IMAGE" prepare /src --db-dir /db
+}
+
+cmd_test() {
+  need_docker; need_image; mountable "$ROOT"
+  docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 \
+    --mount "type=bind,src=$ROOT,dst=/repo,readonly" -w /repo --entrypoint sh "$IMAGE" -ec '
+      python -m venv --system-site-packages /tmp/venv
+      /tmp/venv/bin/pip install --quiet --disable-pip-version-check pytest==9.1.1
+      PYTHONPATH=/repo/src /tmp/venv/bin/python -m pytest -q -p no:cacheprovider'
+}
+
+cmd_lock() {
+  need_docker; mountable "$ROOT"
+  echo "Фиксирую зависимости образа ..."
+  docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+    --mount "type=bind,src=$ROOT/docker,dst=/work" -w /work "$PYTHON_IMAGE" sh -ec '
+      python -m venv /tmp/venv
+      /tmp/venv/bin/pip install --quiet --disable-pip-version-check uv
+      /tmp/venv/bin/uv pip compile requirements.in --override overrides.txt --universal --python-version 3.12 \
+        --generate-hashes --quiet -o requirements.txt'
+  echo "Готово: docker/requirements.txt (проверьте изменения и закоммитьте)"
+}
+
+cmd_selftest() { need_docker; need_image; sandbox --network bridge "$IMAGE" selftest; }
+
+cmd_setup() {
+  need_docker
+  grep -q -- '--hash=' "$ROOT/docker/requirements.txt" || cmd_lock
+  echo "== Сборка"; cmd_build
+  echo "== Автотесты"; cmd_test
+  echo "== Самопроверка сканеров"; cmd_selftest
+  echo "Готово. Проверка проекта: $ROOT/proba scan <папка|git-URL> --online"
+}
+
+cmd_clean() {
+  need_docker
+  # без -f: образ, которым пользуется чужой контейнер, Docker удалить не даст
+  local image
+  for image in "$IMAGE" ghcr.io/gitleaks/gitleaks:v8.30.1 ghcr.io/google/osv-scanner:v2.7.1 "$PYTHON_IMAGE"; do
+    docker image rm "$image" >/dev/null 2>&1 && echo "удалён образ $image" || true
+  done
+  rm -rf "$HOME/.proba"
+  local link="$HOME/.local/bin/proba-docker"
+  if [ -L "$link" ]; then rm -f "$link"; fi
+  echo "Удалён каталог $HOME/.proba. Отчёты и репозиторий не тронуты."
+}
+
+command_name="${1:-help}"
+[ $# -gt 0 ] && shift
+case "$command_name" in
+  setup) cmd_setup ;;
+  scan) cmd_scan "$@" ;;
+  update) cmd_update "$@" ;;
+  doctor) need_docker; need_image; sandbox --network none "$IMAGE" doctor /tmp ;;
+  test) cmd_test ;;
+  selftest) cmd_selftest ;;
+  lock) cmd_lock ;;
+  build) need_docker; cmd_build ;;
+  clean) cmd_clean ;;
+  export) [ $# -eq 1 ] || die "укажите файл"; need_docker; need_image; docker save -o "$1" "$IMAGE"; echo "Сохранено: $1" ;;
+  import) [ $# -eq 1 ] || die "укажите файл"; need_docker; docker load -i "$1" ;;
+  help|-h|--help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac
