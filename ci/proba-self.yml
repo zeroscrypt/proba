@@ -1,0 +1,98 @@
+# CI самой proba. Чтобы включить, скопируйте в .github/workflows/proba.yml.
+# Действия закреплены по SHA коммита.
+name: proba
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "23 2 * * 1"   # понедельник, UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Базовые образы закреплены
+        run: test -f docker/images.lock
+      - run: ./proba build --pull --no-cache
+      - run: ./proba test
+      - run: ./proba selftest
+      - run: ./proba scan . --online --builtin-config --out "$RUNNER_TEMP/reports"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: proba-reports
+          path: ${{ runner.temp }}/reports/
+          if-no-files-found: ignore
+
+  # Раз в неделю: проходят ли проверки на свежих версиях. Ничего не коммитит:
+  # изменения прикладываются файлом, решение принимает человек.
+  updates:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./proba upgrade --latest
+      - run: git diff -- docker/ > "$RUNNER_TEMP/updates.patch"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: proba-updates
+          path: ${{ runner.temp }}/updates.patch
+
+  # Публикация и подпись образа. Выключено, пока в настройках репозитория нет
+  # переменной PROBA_PUBLISH=true: подпись оставляет запись в публичном журнале Sigstore.
+  publish:
+    needs: check
+    if: vars.PROBA_PUBLISH == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+      - name: Вход в ghcr.io
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Сборка, самопроверка, подпись
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          locked() { sed -n "s/^$1=//p" docker/images.lock; }
+          docker buildx build --platform linux/amd64,linux/arm64 --pull --no-cache \
+            -f docker/Dockerfile \
+            --build-arg "BASE=$(locked BASE)" \
+            --build-arg "GITLEAKS_IMAGE=$(locked GITLEAKS_IMAGE)" \
+            --build-arg "OSV_IMAGE=$(locked OSV_IMAGE)" \
+            --label "io.proba.inputs=$(./proba inputs)" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --sbom=true --provenance=mode=max \
+            --metadata-file "$RUNNER_TEMP/meta.json" \
+            -t "$image:sha-$GITHUB_SHA" --push .
+          digest="$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/meta.json")"
+          docker run --rm "$image@$digest" selftest
+          cosign sign --yes "$image@$digest"
+          cosign verify "$image@$digest" \
+            --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/proba.yml@refs/heads/main" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null
+          docker buildx imagetools create -t "$image:main" "$image@$digest"
+          echo "Подписанный образ: \`$image@$digest\`" >> "$GITHUB_STEP_SUMMARY"

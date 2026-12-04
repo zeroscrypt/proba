@@ -1,8 +1,8 @@
 # Обычная сборка (нужен интернет). Сборка из заранее скачанных файлов: Dockerfile.vendor.
-# Для воспроизводимости замените теги на digest (@sha256:...).
-ARG BASE=python:3.12-slim-bookworm
-ARG GITLEAKS_IMAGE=ghcr.io/gitleaks/gitleaks:v8.30.1
-ARG OSV_IMAGE=ghcr.io/google/osv-scanner:v2.7.1
+# Собирайте через ./proba build: базовые образы по digest берутся из docker/images.lock.
+ARG BASE
+ARG GITLEAKS_IMAGE
+ARG OSV_IMAGE
 
 FROM ${GITLEAKS_IMAGE} AS gitleaks
 FROM ${OSV_IMAGE} AS osv

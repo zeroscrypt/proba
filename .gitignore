@@ -10,3 +10,4 @@ proba-reports/
 docker/vendor/*
 !docker/vendor/README.md
 .env
+.DS_Store

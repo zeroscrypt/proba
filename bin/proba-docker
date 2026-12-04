@@ -8,11 +8,22 @@ while [ -L "$SELF" ]; do
   case "$link" in /*) SELF="$link" ;; *) SELF="$(dirname "$SELF")/$link" ;; esac
 done
 ROOT="$(cd "$(dirname "$SELF")/.." && pwd -P)"
-IMAGE="${PROBA_IMAGE:-proba:0.1.0}"
-PYTHON_IMAGE="${PROBA_PYTHON_IMAGE:-python:3.12-slim-bookworm}"
+IMAGE="${PROBA_IMAGE:-proba:0.2.0}"
+PYTHON_IMAGE="${PROBA_PYTHON_IMAGE:-}"
+UV_VERSION="0.13.12"
+# адрес зашит в файл, а не берётся из .git/config
+OFFICIAL_URL="https://github.com/zeroscrypt/proba.git"
+IMAGES_IN="$ROOT/docker/images.in"
+IMAGES_LOCK="$ROOT/docker/images.lock"
+IMAGE_KEYS="BASE GITLEAKS_IMAGE OSV_IMAGE"
 DB_DIR="${PROBA_DB_DIR:-$HOME/.proba/db}"
 CLEANUP=""
-trap 'if [ -n "$CLEANUP" ]; then rm -rf "$CLEANUP"; fi' EXIT
+UPGRADE_BACKUP=""
+on_exit() {
+  if [ -n "$UPGRADE_BACKUP" ]; then restore_upgrade; fi
+  if [ -n "$CLEANUP" ]; then rm -rf "$CLEANUP"; fi
+}
+trap on_exit EXIT
 
 die() { echo "proba: $*" >&2; exit 2; }
 
@@ -21,6 +32,10 @@ usage() {
 Использование:
   ./proba setup                         первый запуск: сборка, тесты, самопроверка
   ./proba scan <папка|git-URL> [--online] [--out КАТАЛОГ] [--builtin-config]
+                [--verified [--commit SHA]]     сначала verify, иначе отказ
+  ./proba upgrade [--latest]            обновить компоненты, проверить, при сбое откатить
+  ./proba verify [--commit SHA]         файлы и образ соответствуют одобренному коммиту?
+  ./proba pin                           закрепить базовые образы по digest
   ./proba update <папка|git-URL>        скачать базы уязвимостей для офлайна
   ./proba doctor                        инструменты внутри образа
   ./proba test                          автотесты proba в контейнере
@@ -41,7 +56,59 @@ need_docker() {
 
 mountable() { case "$1" in *,*) die "запятая в пути не поддерживается: $1" ;; esac; }
 
-cmd_build() { docker build -f "$ROOT/docker/Dockerfile" -t "$IMAGE" "$ROOT"; }
+sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | cut -d' ' -f1; }
+
+# Отпечаток всего, из чего собирается образ. Записывается в метку образа.
+cmd_inputs() {
+  (cd "$ROOT" && find src docker -type f ! -path '*/__pycache__/*' ! -path 'docker/vendor/*' ! -name .DS_Store |
+    LC_ALL=C sort | while IFS= read -r file; do printf '%s %s\n' "$(sha256 <"$file")" "$file"; done) | sha256
+}
+
+# Значение из images.in или images.lock. Файлы только читаются, но не выполняются.
+image_value() {
+  local value
+  value="$(sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1)"
+  printf '%s' "$value" | grep -Eq '^[a-z0-9][A-Za-z0-9._/:@-]*$' || return 1
+  printf '%s' "$value"
+}
+
+locked_image() {
+  local value
+  value="$(image_value "$IMAGES_LOCK" "$1")" || die "в docker/images.lock нет $1; выполните ./proba pin"
+  case "$value" in *@sha256:*) printf '%s' "$value" ;; *) die "$1 не закреплён по digest" ;; esac
+}
+
+cmd_pin() {
+  need_docker
+  local key tag output digest result=""
+  for key in $IMAGE_KEYS; do
+    tag="$(image_value "$IMAGES_IN" "$key")" || die "в docker/images.in нет $key"
+    echo "Закрепляю $tag ..."
+    output="$(docker pull "$tag")" || die "не удалось скачать $tag"
+    digest="$(printf '%s\n' "$output" | sed -n 's/^Digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' | head -n 1)"
+    [ -n "$digest" ] || die "docker не сообщил digest для $tag"
+    result="$result$key=$tag@$digest
+"
+  done
+  printf '# Создаётся командой ./proba pin из images.in. Проверяйте изменения перед коммитом.\n%s' \
+    "$result" >"$IMAGES_LOCK"
+  echo "Готово: docker/images.lock"
+}
+
+python_image() { if [ -n "$PYTHON_IMAGE" ]; then printf '%s' "$PYTHON_IMAGE"; else locked_image BASE; fi; }
+
+# параметры, например --pull --no-cache, передаются в docker build
+cmd_build() {
+  [ -f "$IMAGES_LOCK" ] || cmd_pin
+  local base gitleaks osv inputs
+  base="$(locked_image BASE)" || exit 2
+  gitleaks="$(locked_image GITLEAKS_IMAGE)" || exit 2
+  osv="$(locked_image OSV_IMAGE)" || exit 2
+  inputs="$(cmd_inputs)"
+  docker build "$@" -f "$ROOT/docker/Dockerfile" -t "$IMAGE" \
+    --build-arg "BASE=$base" --build-arg "GITLEAKS_IMAGE=$gitleaks" --build-arg "OSV_IMAGE=$osv" \
+    --label "io.proba.inputs=$inputs" "$ROOT"
+}
 
 need_image() { docker image inspect "$IMAGE" >/dev/null 2>&1 || cmd_build; }
 
@@ -85,18 +152,29 @@ resolve_target() {
 
 cmd_scan() {
   [ $# -ge 1 ] || die "укажите папку или git-URL"
-  local target="$1" online=0 builtin=0 out="" network="none" status=0
+  local target="$1" online=0 builtin=0 out="" network="none" status=0 verified=0 commit=""
   shift
   while [ $# -gt 0 ]; do
     case "$1" in
       --online) online=1 ;;
       --builtin-config) builtin=1 ;;
       --out) [ $# -ge 2 ] || die "--out требует каталог"; out="$2"; shift ;;
+      --verified) verified=1 ;;
+      --commit) [ $# -ge 2 ] || die "--commit требует SHA"; commit="$2"; shift ;;
       *) die "неизвестный параметр: $1" ;;
     esac
     shift
   done
-  need_docker; need_image; resolve_target "$target"
+  need_docker
+  if [ "$verified" = 1 ]; then
+    verify "$commit"
+    # запускаем именно проверенный образ, а не то, на что тег укажет позже
+    IMAGE="$VERIFIED_ID"
+  else
+    [ -z "$commit" ] || die "--commit действует только вместе с --verified"
+    need_image
+  fi
+  resolve_target "$target"
   [ -n "$out" ] || out="$PWD/proba-reports/$NAME-$(date +%Y%m%d-%H%M%S)"
   mkdir -p "$out" "$DB_DIR"
   out="$(cd "$out" && pwd -P)"
@@ -139,22 +217,180 @@ cmd_test() {
       PYTHONPATH=/repo/src /tmp/venv/bin/python -m pytest -q -p no:cacheprovider'
 }
 
+# cmd_lock [--upgrade|--latest]
 cmd_lock() {
   need_docker; mountable "$ROOT"
+  local mode="${1:-}" image
+  [ -f "$IMAGES_LOCK" ] || cmd_pin
+  image="$(python_image)" || exit 2
   echo "Фиксирую зависимости образа ..."
-  docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
-    --mount "type=bind,src=$ROOT/docker,dst=/work" -w /work "$PYTHON_IMAGE" sh -ec '
+  docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e "UV_VERSION=$UV_VERSION" -e "MODE=$mode" \
+    --mount "type=bind,src=$ROOT/docker,dst=/work" -w /work "$image" sh -ec '
       python -m venv /tmp/venv
-      /tmp/venv/bin/pip install --quiet --disable-pip-version-check uv
-      /tmp/venv/bin/uv pip compile requirements.in --override overrides.txt --universal --python-version 3.12 \
-        --generate-hashes --quiet -o requirements.txt'
+      /tmp/venv/bin/pip install --quiet --disable-pip-version-check "uv==$UV_VERSION"
+      compile() {
+        /tmp/venv/bin/uv pip compile "$@" --override overrides.txt --universal --python-version 3.12 \
+          --generate-hashes --quiet -o requirements.txt
+      }
+      if [ "$MODE" = --latest ]; then
+        # свежие версии и для прямых зависимостей, затем записываем их в requirements.in
+        sed "s/==/>=/" requirements.in >/tmp/latest.in
+        compile /tmp/latest.in --upgrade
+        python - <<PY
+import re
+locked = dict(re.findall(r"^([a-z0-9_.-]+)==([^ ;\\\\]+)", open("requirements.txt").read(), re.M))
+def bump(m):
+    return m[1] + "==" + locked[re.sub(r"[_.]", "-", m[1].lower())]
+text = open("requirements.in").read()
+open("requirements.in", "w").write(re.sub(r"^([A-Za-z0-9_.-]+)==\\S+", bump, text, flags=re.M))
+PY
+        compile requirements.in
+      elif [ "$MODE" = --upgrade ]; then
+        compile requirements.in --upgrade
+      else
+        compile requirements.in
+      fi'
   echo "Готово: docker/requirements.txt (проверьте изменения и закоммитьте)"
+}
+
+UPGRADE_FILES="images.lock requirements.in requirements.txt"
+
+restore_upgrade() {
+  local file
+  for file in $UPGRADE_FILES; do
+    if [ -f "$UPGRADE_BACKUP/$file" ]; then
+      cp "$UPGRADE_BACKUP/$file" "$ROOT/docker/$file"
+    else
+      rm -f "$ROOT/docker/$file"
+    fi
+  done
+  rm -rf "$UPGRADE_BACKUP"; UPGRADE_BACKUP=""
+  docker image rm "$CANDIDATE" >/dev/null 2>&1 || true
+  echo "Обновление отменено: файлы в docker/ возвращены, рабочий образ не менялся." >&2
+}
+
+cmd_upgrade() {
+  local mode="--upgrade" file reports
+  case "${1:-}" in
+    "") ;;
+    --latest) mode="--latest" ;;
+    *) die "неизвестный параметр: $1" ;;
+  esac
+  [ $# -le 1 ] || die "лишние параметры"
+  [ -z "${PROBA_IMAGE:-}${PROBA_PYTHON_IMAGE:-}" ] || die "уберите переменные PROBA_IMAGE и PROBA_PYTHON_IMAGE"
+  need_docker
+  local current="$IMAGE"
+  CANDIDATE="$IMAGE-candidate"
+  UPGRADE_BACKUP="$(mktemp -d)"
+  for file in $UPGRADE_FILES; do
+    if [ -f "$ROOT/docker/$file" ]; then cp "$ROOT/docker/$file" "$UPGRADE_BACKUP/$file"; fi
+  done
+  reports="$ROOT/proba-reports/upgrade-$(date +%Y%m%d-%H%M%S)"
+  IMAGE="$CANDIDATE"
+  # каждый шаг в своей оболочке: ошибка в любом приводит к откату
+  # "( ... ) || ..." отключил бы set -e внутри шага, поэтому код возврата берём отдельно
+  step() {
+    local rc
+    echo "== $1"; shift
+    set +e
+    ( set -e; UPGRADE_BACKUP=""; CLEANUP=""; "$@" )
+    rc=$?
+    set -e
+    [ "$rc" -eq 0 ] || exit 1
+  }
+  step "Базовые образы" cmd_pin
+  step "Зависимости" cmd_lock "$mode"
+  step "Сборка без кеша" cmd_build --pull --no-cache
+  step "Автотесты" cmd_test
+  step "Самопроверка сканеров" cmd_selftest
+  step "Проверка самой proba" cmd_scan "$ROOT" --online --builtin-config --out "$reports"
+  docker tag "$CANDIDATE" "$current"
+  docker image rm "$CANDIDATE" >/dev/null 2>&1 || true
+  rm -rf "$UPGRADE_BACKUP"; UPGRADE_BACKUP=""
+  echo "Обновление прошло все проверки. Отчёт: $reports/report.md"
+  echo "Просмотрите git diff docker/ и закоммитьте. Версии gitleaks, osv-scanner и Python"
+  echo "меняются только вручную в docker/images.in."
+}
+
+git_ro() {
+  GIT_NO_REPLACE_OBJECTS=1 git -C "$ROOT" --no-optional-locks \
+    -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"
+}
+
+refuse() { die "ПРОВЕРКА НЕ ПРОЙДЕНА: $*"; }
+
+# Сверка с коммитом и образом. Устанавливает VERIFIED_ID.
+verify() {
+  local expected="$1" head tree files mode type blob path bad="" id label inputs
+  [ -z "${PROBA_IMAGE:-}${PROBA_PYTHON_IMAGE:-}" ] || refuse "заданы переменные PROBA_IMAGE или PROBA_PYTHON_IMAGE"
+  command -v git >/dev/null 2>&1 || refuse "нужен git"
+  need_docker
+  head="$(git_ro rev-parse --verify HEAD)" || refuse "$ROOT не является репозиторием git"
+  if [ -z "$expected" ]; then
+    expected="$(cd / && git ls-remote "$OFFICIAL_URL" refs/heads/main | cut -f1)" || expected=""
+    [ -n "$expected" ] || refuse "не удалось узнать коммит main на GitHub; укажите --commit SHA"
+  fi
+  printf '%s' "$expected" | grep -Eq '^[0-9a-f]{40}$' || refuse "нужен полный SHA коммита (40 знаков)"
+  [ "$head" = "$expected" ] || refuse "текущий коммит $head, одобрен $expected"
+
+  # содержимое сравнивается напрямую: git status можно обмануть флагами индекса
+  tree="$(git_ro -c core.quotePath=false ls-tree -r "$head")" || refuse "не читается дерево коммита"
+  while read -r mode type blob path; do
+    if [ -L "$ROOT/$path" ] || [ ! -f "$ROOT/$path" ] ||
+       [ "$(git_ro hash-object --no-filters -- "$path")" != "$blob" ]; then
+      bad="$bad
+  изменён или удалён: $path"
+    fi
+  done <<TREE
+$tree
+TREE
+  # всё, что попадает в образ или запускается, должно быть в коммите
+  files="$(cd "$ROOT" && find src bin docker -type f ! -path '*/__pycache__/*' ! -path 'docker/vendor/*' ! -name .DS_Store &&
+    find src bin docker -type l)"
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    printf '%s\n' "$tree" | cut -f2 | grep -Fxq -- "$path" || bad="$bad
+  лишний файл: $path"
+  done <<FILES
+$files
+FILES
+  [ -z "$bad" ] || refuse "рабочая копия отличается от коммита:$bad"
+  [ -f "$IMAGES_LOCK" ] || refuse "нет docker/images.lock"
+
+  id="$(docker image inspect --format '{{.Id}}' "$IMAGE" 2>/dev/null)" || refuse "нет образа $IMAGE; выполните ./proba build"
+  label="$(docker image inspect --format '{{index .Config.Labels "io.proba.inputs"}}' "$id")" || label=""
+  inputs="$(cmd_inputs)"
+  [ "$label" = "$inputs" ] || refuse "образ собран не из этих файлов; выполните ./proba build"
+  # код в образе извлекается без запуска образа
+  local copy container
+  copy="$(mktemp -d)"
+  container="$(docker create "$id")" || refuse "не удалось открыть образ"
+  if ! docker cp "$container:/opt/proba" "$copy/proba" >/dev/null; then
+    docker rm "$container" >/dev/null 2>&1; rm -rf "$copy"; refuse "в образе нет /opt/proba"
+  fi
+  docker rm "$container" >/dev/null 2>&1 || true
+  if ! diff -r -x __pycache__ -x .DS_Store "$ROOT/src" "$copy/proba" >/dev/null; then
+    rm -rf "$copy"; refuse "код proba в образе отличается от репозитория"
+  fi
+  rm -rf "$copy"
+  VERIFIED_ID="$id"
+  echo "Проверка пройдена: коммит $head, образ $id"
+}
+
+cmd_verify() {
+  local commit=""
+  if [ $# -gt 0 ]; then
+    [ "$1" = --commit ] && [ $# -eq 2 ] || die "использование: verify [--commit SHA]"
+    commit="$2"
+  fi
+  verify "$commit"
 }
 
 cmd_selftest() { need_docker; need_image; sandbox --network bridge "$IMAGE" selftest; }
 
 cmd_setup() {
   need_docker
+  [ -f "$IMAGES_LOCK" ] || cmd_pin
   grep -q -- '--hash=' "$ROOT/docker/requirements.txt" || cmd_lock
   echo "== Сборка"; cmd_build
   echo "== Автотесты"; cmd_test
@@ -165,8 +401,12 @@ cmd_setup() {
 cmd_clean() {
   need_docker
   # без -f: образ, которым пользуется чужой контейнер, Docker удалить не даст
-  local image
-  for image in "$IMAGE" ghcr.io/gitleaks/gitleaks:v8.30.1 ghcr.io/google/osv-scanner:v2.7.1 "$PYTHON_IMAGE"; do
+  local image key images="$IMAGE $IMAGE-candidate proba:0.1.0"
+  for key in $IMAGE_KEYS; do
+    image="$(image_value "$IMAGES_IN" "$key")" && images="$images $image"
+    image="$(image_value "$IMAGES_LOCK" "$key")" && images="$images $image"
+  done
+  for image in $images; do
     docker image rm "$image" >/dev/null 2>&1 && echo "удалён образ $image" || true
   done
   rm -rf "$HOME/.proba"
@@ -185,7 +425,11 @@ case "$command_name" in
   test) cmd_test ;;
   selftest) cmd_selftest ;;
   lock) cmd_lock ;;
-  build) need_docker; cmd_build ;;
+  pin) cmd_pin ;;
+  upgrade) cmd_upgrade "$@" ;;
+  verify) cmd_verify "$@" ;;
+  inputs) cmd_inputs ;;
+  build) need_docker; cmd_build "$@" ;;
   clean) cmd_clean ;;
   export) [ $# -eq 1 ] || die "укажите файл"; need_docker; need_image; docker save -o "$1" "$IMAGE"; echo "Сохранено: $1" ;;
   import) [ $# -eq 1 ] || die "укажите файл"; need_docker; docker load -i "$1" ;;
